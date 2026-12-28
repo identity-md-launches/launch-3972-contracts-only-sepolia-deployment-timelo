@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH06",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "Contracts-only Sepolia deployment of TimeLockMerkleDropH06 (TLMD06), Hour 06 of the cee.wtf Secret Santa (#simsanta) Time-Lock Merkle Drop. Standalone non-token claim vault with zero constructor arguments, zero total supply and zero fees; no pausing or upgrade mechanism. Constants: DROP_HOUR=6, UNLOCK_AT=1798671600, EXPIRES_AT=1798758000, MERKLE_ROOT=0x1f4833418ccffecb04d8b2f5f5dece51f13f848687350ad21388c673362c11bb. The 86400-second claim window includes unlock and excludes expiry. Claims verify opaque leaves with OpenZeppelin MerkleProof, track claimed indices in a packed bitmap and record claimant, leaf and timestamp. Leaves are not bound to an index or caller. The fixed owner, 0x293a101c65a367263141e0f354f1c6fcd190cef3, can sweep optional native ETH only at or after expiry through the reentrancy-guarded sweepAfterExpiry. Deployment requires no ETH funding or initialization calls."
+}
