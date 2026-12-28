@@ -18,10 +18,12 @@ contract CustodyHandler is DropFixture {
     // Sample both sides of word boundaries, including the last bitmap word.
     uint256[INDEX_COUNT] public indexes = [0, 1, 255, 256, type(uint256).max - 1, type(uint256).max];
     mapping(uint256 => address) public firstCaller;
+    mapping(uint256 => bytes32) public firstLeaf;
     mapping(uint256 => uint256) public firstTime;
 
-    constructor(TimeLockMerkleDropH06 vault) {
-        real = vault;
+    constructor(TimeLockMerkleDropH06 vault, bytes32[] memory tree) {
+        drop = vault;
+        leaves = tree;
         for (uint256 i; i < actors.length; ++i) {
             actors[i] = payable(_account(i));
             expectedBalance[actors[i]] = STARTING_BALANCE;
@@ -44,28 +46,34 @@ contract CustodyHandler is DropFixture {
         address sender = actors[who % actors.length];
         amount = bound(amount, 0, expectedBalance[sender]);
         vm.prank(sender);
-        (bool ok,) = address(real).call{value: amount}("");
+        (bool ok,) = address(drop).call{value: amount}("");
         assertTrue(ok, "funding failed");
         expectedBalance[sender] -= amount;
         expectedVault += amount;
     }
 
-    function claim(uint8 who, uint8 position, bool invalid) external {
+    /// @dev Three kinds of claim: a leaf with its proof, a leaf that is not in the tree, and the public root with
+    /// no proof, which verifies in the view and must still be refused.
+    function claim(uint8 who, uint8 position, uint8 leafPosition, uint8 kind) external {
         address sender = actors[who % actors.length];
         uint256 index = indexes[position % indexes.length];
-        // For an empty proof OpenZeppelin compares the supplied value directly to the root.
-        bytes32 leaf = invalid ? bytes32(0) : REAL_ROOT;
+        bytes32 leaf = leaves[leafPosition % LEAF_COUNT];
+        bytes32[] memory proof = _proof(leafPosition % LEAF_COUNT);
+        kind %= 3;
+        if (kind == 1) leaf = ~leaf;
+        if (kind == 2) (leaf, proof) = (drop.MERKLE_ROOT(), new bytes32[](0));
         bytes4 failure;
         if (block.timestamp < UNLOCK_AT) failure = TimeLockMerkleDropH06.NotYetUnlocked.selector;
         else if (block.timestamp >= EXPIRES_AT) failure = TimeLockMerkleDropH06.DropExpired.selector;
         else if (firstCaller[index] != address(0)) failure = TimeLockMerkleDropH06.AlreadyClaimed.selector;
-        else if (invalid) failure = TimeLockMerkleDropH06.InvalidProof.selector;
+        else if (kind != 0) failure = TimeLockMerkleDropH06.InvalidProof.selector;
 
         if (failure != bytes4(0)) vm.expectRevert(failure);
         vm.prank(sender);
-        real.claim(index, leaf, new bytes32[](0));
+        drop.claim(index, leaf, proof);
         if (failure == bytes4(0)) {
             firstCaller[index] = sender;
+            firstLeaf[index] = leaf;
             firstTime[index] = block.timestamp;
         }
     }
@@ -74,7 +82,7 @@ contract CustodyHandler is DropFixture {
         address payable recipient = actors[who % actors.length];
         if (block.timestamp < EXPIRES_AT) vm.expectRevert(TimeLockMerkleDropH06.NotYetExpired.selector);
         vm.prank(LAUNCH_OWNER);
-        real.sweepAfterExpiry(recipient);
+        drop.sweepAfterExpiry(recipient);
         if (block.timestamp >= EXPIRES_AT) {
             expectedBalance[recipient] += expectedVault;
             expectedVault = 0;
@@ -90,24 +98,26 @@ contract CustodyHandler is DropFixture {
                     : TimeLockMerkleDropH06.SweepFailed.selector
             );
             vm.prank(LAUNCH_OWNER);
-            real.sweepAfterExpiry(payable(address(this)));
+            drop.sweepAfterExpiry(payable(address(this)));
         } else {
             address payable stranger = actors[who % actors.length];
             vm.expectRevert(TimeLockMerkleDropH06.NotOwner.selector);
             vm.prank(stranger, LAUNCH_OWNER);
-            real.sweepAfterExpiry(stranger);
+            drop.sweepAfterExpiry(stranger);
         }
     }
 }
 
+/// @dev Runs on the production runtime with only the root constant replaced (see `DropFixture`), so that real
+/// leaves can be claimed.
 /// forge-config: default.invariant.runs = 128
 contract TimeLockMerkleDropH06CustodyTest is DropFixture {
     CustodyHandler private handler;
 
     function setUp() public {
         vm.warp(UNLOCK_AT - 1);
-        real = new TimeLockMerkleDropH06();
-        handler = new CustodyHandler(real);
+        _setUpFixture();
+        handler = new CustodyHandler(drop, leaves);
         bytes4[] memory actions = new bytes4[](5);
         actions[0] = CustodyHandler.advance.selector;
         actions[1] = CustodyHandler.fund.selector;
@@ -119,7 +129,7 @@ contract TimeLockMerkleDropH06CustodyTest is DropFixture {
     }
 
     function invariant_everyWeiIsAtTheExpectedAddress() public view {
-        uint256 total = address(real).balance;
+        uint256 total = address(drop).balance;
         assertEq(total, handler.expectedVault(), "vault balance");
         for (uint256 i; i < ACTOR_COUNT; ++i) {
             address actor = handler.actors(i);
@@ -127,18 +137,18 @@ contract TimeLockMerkleDropH06CustodyTest is DropFixture {
             total += actor.balance;
         }
         assertEq(total, ACTOR_COUNT * handler.STARTING_BALANCE(), "ETH conservation");
-        assertEq(real.totalSupply(), 0);
+        assertEq(drop.totalSupply(), 0);
     }
 
     function invariant_bitmapAndRecordsMatchFirstSuccessfulClaims() public view {
-        assertEq(real.isWindowOpen(), block.timestamp >= UNLOCK_AT && block.timestamp < EXPIRES_AT);
+        assertEq(drop.isWindowOpen(), block.timestamp >= UNLOCK_AT && block.timestamp < EXPIRES_AT);
         for (uint256 i; i < INDEX_COUNT; ++i) {
             uint256 index = handler.indexes(i);
             address first = handler.firstCaller(index);
-            (address claimant, bytes32 leaf, uint64 time) = real.claimRecord(index);
-            assertEq(real.isClaimed(index), first != address(0));
+            (address claimant, bytes32 leaf, uint64 time) = drop.claimRecord(index);
+            assertEq(drop.isClaimed(index), first != address(0));
             assertEq(claimant, first);
-            assertEq(leaf, first == address(0) ? bytes32(0) : REAL_ROOT);
+            assertEq(leaf, handler.firstLeaf(index));
             assertEq(time, handler.firstTime(index));
         }
     }
@@ -147,7 +157,7 @@ contract TimeLockMerkleDropH06CustodyTest is DropFixture {
     function afterInvariant() public {
         if (block.timestamp < EXPIRES_AT) vm.warp(EXPIRES_AT);
         handler.sweep(0);
-        assertEq(address(real).balance, 0);
+        assertEq(address(drop).balance, 0);
         invariant_everyWeiIsAtTheExpectedAddress();
         invariant_bitmapAndRecordsMatchFirstSuccessfulClaims();
     }
