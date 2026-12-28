@@ -14,9 +14,13 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// The one privileged action is `sweepAfterExpiry`, which lets the fixed owner move whatever native ETH the
 /// contract holds once the claim window has closed.
 ///
+/// A claim needs at least one proof element. With an empty proof the only value that verifies is `MERKLE_ROOT`
+/// itself, a public constant, so `claim` refuses it: holding the root is not holding a leaf. This assumes the tree
+/// has two or more leaves (see the README, "Assumptions").
+///
 /// What the contract does NOT enforce (see the README, "Known limitations"): the leaf is an opaque bytes32 chosen
-/// by the caller, so it is bound neither to `index` nor to `msg.sender`, and any value that verifies against the
-/// root is accepted (the root itself with an empty proof, or an inner node with a shortened proof, included).
+/// by the caller, so it is bound neither to `index` nor to `msg.sender`, and an inner node of the tree with the
+/// tail of a real proof is accepted like a leaf.
 contract TimeLockMerkleDropH06 is ReentrancyGuard {
     /// @notice Which of the 24 hourly drops this is.
     uint8 public constant DROP_HOUR = 6;
@@ -66,7 +70,7 @@ contract TimeLockMerkleDropH06 is ReentrancyGuard {
     error DropExpired();
     /// @notice `index` has been claimed before.
     error AlreadyClaimed();
-    /// @notice `leaf` and `proof` do not verify against `MERKLE_ROOT`.
+    /// @notice `proof` is empty, or `leaf` and `proof` do not verify against `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice The caller is not `OWNER`.
     error NotOwner();
@@ -86,10 +90,11 @@ contract TimeLockMerkleDropH06 is ReentrancyGuard {
     }
 
     /// @notice Records a claim of `leaf` under `index` for the caller.
-    /// @dev Checks run in this order: window not open, window closed, index taken, proof invalid.
+    /// @dev Checks run in this order: window not open, window closed, index taken, proof empty or invalid.
+    /// An empty proof is refused even for `leaf == MERKLE_ROOT`, which `verifyLeaf` reports as verifying.
     /// @param index Position in the claimed bitmap. Each index can be claimed once.
     /// @param leaf The leaf to prove, exactly as it sits in the tree (already hashed).
-    /// @param proof Sibling hashes from the leaf up to `MERKLE_ROOT`.
+    /// @param proof Sibling hashes from the leaf up to `MERKLE_ROOT`. At least one.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
@@ -99,7 +104,7 @@ contract TimeLockMerkleDropH06 is ReentrancyGuard {
         uint256 word = _claimedBitMap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
 
-        if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         _claimedBitMap[wordIndex] = word | mask;
         // casting to 'uint64' is safe because the window check above bounds block.timestamp below EXPIRES_AT.
@@ -162,6 +167,7 @@ contract TimeLockMerkleDropH06 is ReentrancyGuard {
     }
 
     /// @notice Whether `leaf` with `proof` verifies against `MERKLE_ROOT`. Ignores the time window and claims.
+    /// @dev The plain OpenZeppelin check, so `verifyLeaf(MERKLE_ROOT, [])` is true although `claim` refuses it.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) external pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }

@@ -29,6 +29,7 @@ contract DropHandler is Test {
     uint256 public sweepsBeforeExpiry;
     uint256 public sweepsByStrangers;
     uint256 public wronglyRefused;
+    uint256 public emptyProofClaims;
 
     constructor(TimeLockMerkleDropH06 drop_, bytes32[] memory leaves_) {
         drop = drop_;
@@ -67,6 +68,16 @@ contract DropHandler is Test {
         }
     }
 
+    /// @dev A claim with no proof at all, for the root (which verifies in the view) or for a real leaf.
+    function claimWithoutProof(uint256 index, uint256 position, address claimant, bool useRoot) external {
+        index = bound(index, 0, 600);
+        bytes32 leaf = useRoot ? drop.MERKLE_ROOT() : leaves[bound(position, 0, leaves.length - 1)];
+        vm.prank(claimant);
+        try drop.claim(index, leaf, new bytes32[](0)) {
+            ++emptyProofClaims;
+        } catch {}
+    }
+
     function deposit(uint256 amount) external {
         amount = bound(amount, 0, 10 ether);
         vm.deal(address(this), amount);
@@ -102,11 +113,12 @@ contract TimeLockMerkleDropH06InvariantTest is DropFixture {
         // Start half a day before the unlock, so runs cross both edges of the window.
         vm.warp(UNLOCK_AT - 12 hours);
 
-        bytes4[] memory selectors = new bytes4[](4);
+        bytes4[] memory selectors = new bytes4[](5);
         selectors[0] = DropHandler.warp.selector;
         selectors[1] = DropHandler.claim.selector;
         selectors[2] = DropHandler.deposit.selector;
         selectors[3] = DropHandler.sweep.selector;
+        selectors[4] = DropHandler.claimWithoutProof.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -117,6 +129,7 @@ contract TimeLockMerkleDropH06InvariantTest is DropFixture {
         assertEq(handler.sweepsBeforeExpiry(), 0, "sweep before expiry");
         assertEq(handler.sweepsByStrangers(), 0, "sweep by a stranger");
         assertEq(handler.wronglyRefused(), 0, "outcome differs from the specification");
+        assertEq(handler.emptyProofClaims(), 0, "claim recorded without a proof");
     }
 
     /// @dev ETH is conserved: what was deposited is either still in the vault or was swept to the recipient.

@@ -429,9 +429,9 @@ contract TimeLockMerkleDropH06Test is DropFixture {
         drop.claim(position, leaves[position], proof);
     }
 
-    /// @dev Trees of every small size, including a single leaf (root == leaf, empty proof) and unbalanced ones.
+    /// @dev Trees of every size from two leaves up, unbalanced ones included. A single leaf is the next test.
     function testFuzz_claim_worksForTreesOfAnySize(uint256 size, uint256 position, uint256 index) public {
-        size = bound(size, 1, 33);
+        size = bound(size, 2, 33);
         position = bound(position, 0, size - 1);
         bytes32[] memory tree = new bytes32[](size);
         for (uint256 i; i < size; ++i) {
@@ -446,6 +446,72 @@ contract TimeLockMerkleDropH06Test is DropFixture {
         vm.prank(_account(position));
         sized.claim(index, tree[position], proof);
         assertTrue(sized.isClaimed(index));
+    }
+
+    /// @dev The documented cost of refusing empty proofs: in a single-leaf tree the leaf is the root and its proof
+    /// is empty, so that leaf cannot be claimed. The drop assumes a tree of two or more leaves (README).
+    function test_claim_singleLeafTreeCannotBeClaimed() public {
+        bytes32[] memory tree = new bytes32[](1);
+        tree[0] = _exampleLeaf(0, _account(0));
+        bytes32[] memory proof = MerkleTreeLib.proof(tree, 0);
+        assertEq(proof.length, 0);
+        TimeLockMerkleDropH06 single = _deployPatched(MerkleTreeLib.root(tree), "single-leaf-drop");
+        assertEq(single.MERKLE_ROOT(), tree[0], "the only leaf is the public root");
+
+        vm.warp(UNLOCK_AT);
+        assertTrue(single.verifyLeaf(tree[0], proof));
+        vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
+        vm.prank(_account(0));
+        single.claim(0, tree[0], proof);
+        assertFalse(single.isClaimed(0));
+    }
+
+    /// @dev Holding only the public root is not holding a leaf: the root with an empty proof verifies in the
+    /// view, as OpenZeppelin defines it, and is refused by `claim`. The index stays free for its real holder.
+    function test_claim_revertsOnRootWithEmptyProof() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory empty = new bytes32[](0);
+        assertTrue(drop.verifyLeaf(testRoot, empty), "the view stays the plain MerkleProof.verify");
+
+        vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
+        vm.prank(bob);
+        drop.claim(3, testRoot, empty);
+        assertFalse(drop.isClaimed(3));
+        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(3);
+        assertEq(claimant, address(0));
+        assertEq(leaf, bytes32(0));
+        assertEq(claimedAt, 0);
+
+        vm.prank(_account(3));
+        drop.claim(3, leaves[3], _proof(3));
+        (claimant,,) = drop.claimRecord(3);
+        assertEq(claimant, _account(3), "the refused attempt did not take the index");
+    }
+
+    /// @dev No value at all can be claimed with an empty proof, by anyone, at any time, under any index.
+    function testFuzz_claim_emptyProofNeverClaims(uint256 timestamp, uint256 index, bytes32 leaf, address caller)
+        public
+    {
+        vm.warp(timestamp);
+        bytes32[] memory empty = new bytes32[](0);
+        bytes4 expected = timestamp < UNLOCK_AT
+            ? TimeLockMerkleDropH06.NotYetUnlocked.selector
+            : timestamp >= EXPIRES_AT
+                ? TimeLockMerkleDropH06.DropExpired.selector
+                : TimeLockMerkleDropH06.InvalidProof.selector;
+
+        vm.expectRevert(expected);
+        vm.prank(caller);
+        drop.claim(index, leaf, empty);
+        vm.expectRevert(expected);
+        vm.prank(caller);
+        drop.claim(index, testRoot, empty);
+        vm.expectRevert(expected);
+        vm.prank(caller);
+        real.claim(index, REAL_ROOT, empty);
+
+        assertFalse(drop.isClaimed(index));
+        assertFalse(real.isClaimed(index));
     }
 
     function test_claim_checksRunInTheDocumentedOrder() public {
@@ -534,38 +600,65 @@ contract TimeLockMerkleDropH06Test is DropFixture {
         real.claim(0, leaves[0], proof);
     }
 
-    /// @dev The only proof against the production root this repository can build is the trivial one, where the
-    /// "leaf" is the root itself. It exercises the full claim path of the unpatched contract at both edges of the
-    /// window, and it documents a known limitation: see `test_limitation_*` below and the README.
-    function test_real_timeLockAndClaimPathAgainstTheProductionRoot() public {
+    /// @dev The production contract at every edge of the window, with the only value known to verify against the
+    /// production root: the root itself with an empty proof. It verifies in the view and must never be claimable,
+    /// because the root is public and holding it is not holding a leaf. The time lock still answers first.
+    function test_real_rootWithEmptyProofIsNeverClaimable() public {
         bytes32[] memory empty = new bytes32[](0);
-        assertTrue(real.verifyLeaf(REAL_ROOT, empty));
+        assertTrue(real.verifyLeaf(REAL_ROOT, empty), "the view stays the plain MerkleProof.verify");
 
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH06.NotYetUnlocked.selector);
-        real.claim(0, REAL_ROOT, empty);
-
-        vm.warp(UNLOCK_AT);
-        vm.expectEmit(true, true, true, true, address(real));
-        emit DropClaimed(DROP_HOUR, 0, alice, REAL_ROOT, uint64(UNLOCK_AT));
         vm.prank(alice);
         real.claim(0, REAL_ROOT, empty);
 
-        vm.expectRevert(TimeLockMerkleDropH06.AlreadyClaimed.selector);
-        vm.prank(bob);
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
+        vm.prank(alice);
         real.claim(0, REAL_ROOT, empty);
 
         vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
         vm.prank(bob);
         real.claim(1, REAL_ROOT, empty);
-        (address claimant, bytes32 leaf, uint64 claimedAt) = real.claimRecord(1);
-        assertEq(claimant, bob);
-        assertEq(leaf, REAL_ROOT);
-        assertEq(claimedAt, EXPIRES_AT - 1);
 
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH06.DropExpired.selector);
+        vm.prank(bob);
         real.claim(2, REAL_ROOT, empty);
+
+        for (uint256 index; index < 3; ++index) {
+            assertFalse(real.isClaimed(index));
+            (address claimant, bytes32 leaf, uint64 claimedAt) = real.claimRecord(index);
+            assertEq(claimant, address(0));
+            assertEq(leaf, bytes32(0));
+            assertEq(claimedAt, 0);
+        }
+    }
+
+    /// @dev One account that holds no leaf cannot close indexes for the accounts they were issued to: every
+    /// attempt reverts and logs nothing, over a run of indexes and at the far end of the index space.
+    function test_real_strangerCannotOccupyIndexesWithTheRoot() public {
+        bytes32[] memory empty = new bytes32[](0);
+        vm.warp(UNLOCK_AT);
+        vm.recordLogs();
+        vm.startPrank(bob);
+        for (uint256 index; index < 300; ++index) {
+            vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
+            real.claim(index, REAL_ROOT, empty);
+        }
+        vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
+        real.claim(type(uint256).max, REAL_ROOT, empty);
+        vm.stopPrank();
+
+        assertEq(vm.getRecordedLogs().length, 0, "no DropClaimed was emitted");
+        assertFalse(real.isClaimed(0));
+        assertFalse(real.isClaimed(123));
+        assertFalse(real.isClaimed(299));
+        assertFalse(real.isClaimed(type(uint256).max));
+        // The bitmap words those indexes live in are untouched.
+        assertEq(vm.load(address(real), keccak256(abi.encode(uint256(0), uint256(1)))), bytes32(0));
+        assertEq(vm.load(address(real), keccak256(abi.encode(uint256(1), uint256(1)))), bytes32(0));
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -587,14 +680,11 @@ contract TimeLockMerkleDropH06Test is DropFixture {
         assertEq(second, bob);
     }
 
-    /// @dev The root with an empty proof, and any inner node with the tail of a real proof, verify as "leaves".
-    function test_limitation_rootAndInnerNodesVerifyAsLeaves() public {
+    /// @dev An inner node with the tail of a real proof verifies as a "leaf". Closing this needs the tree's depth
+    /// or its leaf encoding, which are the requester's. The root itself is refused: see
+    /// `test_claim_revertsOnRootWithEmptyProof`.
+    function test_limitation_innerNodesVerifyAsLeaves() public {
         vm.warp(UNLOCK_AT);
-        bytes32[] memory empty = new bytes32[](0);
-        assertTrue(drop.verifyLeaf(testRoot, empty));
-        drop.claim(100, testRoot, empty);
-        assertTrue(drop.isClaimed(100));
-
         bytes32[] memory proof = _proof(0);
         bytes32 innerNode = MerkleTreeLib.hashPair(leaves[0], proof[0]);
         bytes32[] memory tail = new bytes32[](2);
